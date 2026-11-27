@@ -1,26 +1,32 @@
 # 🎙 YMH219 Ses-Metin Stüdyosu
 
 > **YMH 219 – Nesne Tabanlı Programlama** dersi için C# / .NET 8 Windows Forms ile geliştirilmiş,
-> çevrimdışı çalışan ve API anahtarı gerektirmeyen Text-to-Speech / Speech-to-Text uygulaması.
+> **çevrimdışı**, API anahtarı gerektirmeyen, **beş dilli** Text-to-Speech / Speech-to-Text uygulaması.
 
-![.NET](https://img.shields.io/badge/.NET-8.0-512BD4) ![WinForms](https://img.shields.io/badge/UI-Windows%20Forms-0078D4) ![Speech](https://img.shields.io/badge/ses-System.Speech-2ea44f)
+![.NET](https://img.shields.io/badge/.NET-8.0-512BD4) ![WinForms](https://img.shields.io/badge/UI-Windows%20Forms-0078D4) ![Dil](https://img.shields.io/badge/dil-TR%20·%20EN%20·%20DE%20·%20FR%20·%20ES-2ea44f)
 
 **Öğrenci:** Enes ALADAĞ  ·  **Öğrenci No:** 250541128
 
 ---
 
 ## 🛠 Kullanılan Teknolojiler / NuGet Paketleri
-- C# 12, .NET 8, Windows Forms (`net8.0-windows`)
-- `SpeechSynthesizer`, `SpeechRecognitionEngine`, `async/await`
+- C# 12, .NET 8, Windows Forms (`net8.0-windows10.0.19041.0`)
+- Kendi çizilen (GDI+) animasyonlu kontroller; hazır arayüz kütüphanesi yoktur
 
 | NuGet paketi | Sürüm | Ne için? |
 |---|---|---|
-| `System.Speech` | 8.0.0 | Windows'un yerel konuşma sentezi ve tanıma motoru (SAPI) |
+| `System.Speech` | 8.0.0 | `SpeechSynthesizer` ve `SpeechRecognitionEngine` (Windows SAPI) |
+| `Vosk` | 0.3.38 | Çevrimdışı konuşma tanıma (Türkçe dahil) |
+| `NAudio` | 2.2.1 | Mikrofon kaydı ve OneCore sesinin çalınması |
+
+Ayrıca Windows'un yerleşik `Windows.Media.SpeechSynthesis` API'si (OneCore sesleri) kullanılır.
+
+**Neden iki motor?** `System.Speech`, Türkçe konuşma tanımayı desteklemez ve Windows'un Türkçe
+"Microsoft Tolga" sesini göremez. Bu iki boşluk Vosk ve OneCore ile kapatılmıştır.
 
 ## 🚀 Kurulum ve Çalıştırma
-**Gereksinimler:** Windows 10/11, .NET 8 SDK (veya üstü SDK + .NET 8 Desktop Runtime),
-Visual Studio 2022 (*.NET masaüstü geliştirme*). İlk derlemede NuGet paketi için internet gerekir;
-uygulama çalışırken internet gerekmez.
+**Gereksinimler:** Windows 10 (1809+) / 11, .NET 8 SDK (veya üstü SDK + .NET 8 Desktop Runtime),
+Visual Studio 2022 (*.NET masaüstü geliştirme*). İlk derlemede NuGet paketleri için internet gerekir.
 
 **Visual Studio:** `YMH219-SpeechApp.sln` → başlangıç projesi **SpeechApp** → `F5`.
 
@@ -34,153 +40,137 @@ dotnet run --project SpeechApp
 dotnet run --project tests/SpeechApp.Tests
 ```
 
+### Tanıma modelleri (ilk kullanımda)
+Modeller boyutları nedeniyle depoda yer almaz. Dili seçin ve **Modeli İndir** düğmesine basın
+(dil başına 35–45 MB, bir kez; yalnızca bu adım internet ister). Kaynak:
+[alphacephei.com/vosk/models](https://alphacephei.com/vosk/models). Konum:
+`C:\ProgramData\YMH219-SpeechApp\models`.
+
+| Dil | Model |
+|---|---|
+| Türkçe | `vosk-model-small-tr-0.3` |
+| İngilizce | `vosk-model-small-en-us-0.15` |
+| Almanca | `vosk-model-small-de-0.15` |
+| Fransızca | `vosk-model-small-fr-0.22` |
+| İspanyolca | `vosk-model-small-es-0.42` |
+
 ## 🔧 Windows Ses Ayarları
-
-### 1. Konuşma tanıma paketi (STT için zorunlu)
-1. **Ayarlar → Saat ve dil → Dil ve bölge → Dil ekle → English (United States)**
-2. Eklenen dilin yanındaki **⋯ → Dil seçenekleri → Konuşma (Speech)** paketini indirin.
-3. Uygulamada **Yeniden Dene** düğmesine basın (gerekirse uygulamayı yeniden başlatın).
-
-Alternatif olarak yönetici PowerShell:
-```powershell
-Add-WindowsCapability -Online -Name "Language.Speech~~~en-US~0.0.1.0"
-```
-
-> ⚠ Windows, `System.Speech` için **Türkçe konuşma tanıma paketi sunmaz**. Bu nedenle dikte ve sesli
-> komutlar pratikte İngilizce çalışır. Kod, `tr-TR` tanıyıcı bulunursa Türkçe komutları kendiliğinden kullanır.
-
-### 2. Mikrofon
-- **Ayarlar → Sistem → Ses → Giriş:** doğru mikrofonu varsayılan yapın ve seviyesini kontrol edin.
-- **Ayarlar → Gizlilik ve güvenlik → Mikrofon:** *Mikrofon erişimi* ve *Masaüstü uygulamalarının mikrofona erişmesine izin ver* açık olmalı.
-
-### 3. Ses paketleri (TTS)
-Listede yalnızca `System.Speech`'in görebildiği (SAPI "Desktop") sesler çıkar. Windows'un bazı yeni
-sesleri (OneCore) listede görünmez.
+- **Mikrofon:** *Ayarlar → Sistem → Ses → Giriş* bölümünden varsayılan mikrofonu ve seviyesini kontrol edin.
+- **İzin:** *Ayarlar → Gizlilik ve güvenlik → Mikrofon* altında masaüstü uygulamalarına erişim açık olmalı.
+- **Okuma sesi:** Bir dilde okutmak için o dilin sesi yüklü olmalıdır:
+  *Ayarlar → Saat ve dil → Konuşma → Ses ekle*. Yüklü değilse uygulama bunu söyler ve mevcut sesle devam eder.
 
 ## 📖 Kullanım Adımları
+1. Üstten dili seçin (**TR · EN · DE · FR · ES**). Ses, tanıma modeli, örnek metin ve komutlar birlikte değişir.
+2. **Metinden sese:** metni yazın; sesi, hızı (-10…+10) ve ses düzeyini ayarlayın; **Başlat**'a basın.
+   Okunan kelime sarı vurgulanır. **WAV Kaydet** metni ses dosyasına yazar. Hız bir sonraki okumada geçerlidir.
+3. **Sesten metne:** büyük mikrofon düğmesine basıp konuşun. Cümleler metin alanına ve zaman damgalı
+   listeye eklenir; **TXT Aktar** ve **Kopyala** kullanılabilir.
+4. **Sesli komutlar** anahtarını açın:
 
-**Metinden sese**
-1. Sol kutuya metni yazın, ses paketini, hızı (-10…+10) ve ses düzeyini (0…100) seçin.
-2. **Başlat** → okunan kelime sarı vurgulanır. **Duraklat / Devam Et**, **Durdur**, **Temizle** kullanılabilir.
-3. **WAV Kaydet…** metni ses dosyası olarak diske yazar.
-
-Hız ayarı bir sonraki okumada geçerli olur.
-
-**Sesten metne**
-1. **Dinlemeyi Başlat** → mikrofon seviyesi çubukta görünür, tanınan cümleler metin alanına yazılır.
-2. Alt listede her cümle saat ve güven skoruyla tutulur; **TXT Dışa Aktar…** ile kaydedilir.
-3. İsterseniz **Sesli komutlar** kutusunu işaretleyin:
-
-| İngilizce tanıyıcı | Türkçe tanıyıcı | Etki |
-|---|---|---|
-| "Clear screen" | "Ekranı temizle" | Metin alanlarını temizler (transkript listesi korunur) |
-| "Read text" | "Metni oku" | Soldaki metni, boşsa dikte metnini okur |
-| "Stop recording" | "Kaydı durdur" | Dinlemeyi durdurur |
+| Dil | Temizle | Oku | Durdur |
+|---|---|---|---|
+| TR | Ekranı temizle | Metni oku | Kaydı durdur |
+| EN | Clear screen | Read text | Stop recording |
+| DE | Bildschirm löschen | Text vorlesen | Aufnahme stoppen |
+| FR | Effacer l'écran | Lire le texte | Arrêter l'enregistrement |
+| ES | Borrar pantalla | Leer texto | Detener grabación |
 
 Güven skoru %55'in altındaki komutlar yanlışlıkla çalışmaması için uygulanmaz.
 
+| Kısayol | İşlev |
+|---|---|
+| `F5` | Oku |
+| `F6` | Duraklat / Devam |
+| `Esc` | Okumayı durdur |
+| `Ctrl+M` | Mikrofonu aç / kapat |
+
 ## ✨ Temel Özellikler
-- Asenkron seslendirme: Başlat, Duraklat/Devam Et, Durdur, Temizle
-- Gerçek zamanlı kelime takibi (karaoke vurgusu)
-- Ses paketi, hız ve ses düzeyi seçimi; WAV dışa aktarma
-- Sürekli dikte, canlı mikrofon seviyesi göstergesi (VU-meter)
-- Zaman damgalı ve güven skorlu transkript; TXT dışa aktarma
-- Command deseniyle sesli komutlar (aç/kapat)
-- Motor veya mikrofon yoksa yalnızca STT paneli devre dışı kalır, TTS çalışmaya devam eder
-- Aktif işlem, renkli durum bantları ve durum çubuğunda gösterilir
+- Başlat, Duraklat/Devam Et, Durdur, Temizle; gerçek zamanlı kelime takibi ve ilerleme çubuğu
+- Ses seçimi, hız ve ses düzeyi; WAV dışa aktarma
+- Çevrimdışı dikte, anlık ara sonuç, canlı VU-meter
+- Zaman damgalı ve güven skorlu transkript; TXT dışa aktarma, panoya kopyalama
+- Command deseniyle beş dilde sesli komut
+- Koyu/açık tema, 5 vurgu rengi, yazı boyutu; tercihler saklanır
+- Animasyonlar: buton geçişi ve dalga efekti, nabız atan durum rozeti, ses çubukları, mikrofon halkaları, bildirimler
+- Model veya mikrofon yoksa yalnızca STT bölümü devre dışı kalır, TTS çalışmaya devam eder
 
 ## 🖼 Ekran Görüntüleri
 
-**Ana ekran** (konuşma tanıma paketi yüklü olmayan bilgisayarda yedek davranış)
+**Koyu tema: Türkçe okuma ve kelime takibi**
 
-![Ana ekran](docs/01-ana-ekran.png)
+![Kelime takibi](docs/01-kelime-takibi.png)
 
-**Okuma sırasında kelime takibi**
+**Mikrofon dinlerken**
 
-![Kelime takibi](docs/02-kelime-takibi.png)
+![Dinleme](docs/02-dinleme.png)
 
-**Duraklatılmış okuma**
+**Açık tema**
 
-![Duraklatıldı](docs/03-duraklatildi.png)
+![Açık tema](docs/03-acik-tema.png)
 
 ## 🏛 Mimari
 
 ```
-YMH219-SpeechApp/
-├── SpeechApp/
-│   ├── Program.cs
-│   ├── MainForm.cs / MainForm.Designer.cs   → Arayüz; komutların alıcısı (Receiver)
-│   ├── Services/
-│   │   ├── TextToSpeechService.cs           → SpeechSynthesizer sarmalayıcısı
-│   │   ├── SpeechToTextService.cs           → SpeechRecognitionEngine sarmalayıcısı
-│   │   ├── RecognizerSelector.cs            → Yedek kültür seçimi
-│   │   └── WordLocator.cs                   → Vurgulanacak kelimenin konumu
-│   ├── Commands/
-│   │   ├── IVoiceCommand.cs                 → IVoiceCommand, IVoiceCommandTarget
-│   │   ├── VoiceCommands.cs                 → Somut komutlar
-│   │   └── VoiceCommandDispatcher.cs        → Invoker
-│   └── Models/TranscriptEntry.cs
-├── tests/SpeechApp.Tests/
-└── docs/
+SpeechApp/
+├── MainForm.cs / MainForm.Designer.cs   → Arayüz; komutların alıcısı (Receiver)
+├── Services/
+│   ├── TextToSpeechService.cs           → Facade: seçilen sesin motoruna yönlendirir
+│   ├── SpeechToTextService.cs           → Facade: dile uygun tanıma motorunu seçer
+│   ├── Tts/  ISpeechEngine, SapiSpeechEngine, OneCoreSpeechEngine
+│   ├── Stt/  IRecognitionEngine, VoskRecognitionEngine, SapiRecognitionEngine, VoskModelManager
+│   ├── LanguageCatalog.cs, AppSettings.cs, WordLocator.cs
+├── Commands/  IVoiceCommand, VoiceCommands, VoiceCommandDispatcher
+├── Models/    TranscriptEntry
+└── UI/        Theme ve özel kontroller
 ```
 
 ### `System.Speech` yapısı
-`SpeechSynthesizer` metni sese, `SpeechRecognitionEngine` sesi metne çevirir; ikisi de Windows'un SAPI
-motorunu kullanır. Tanıma motoru neyi dinleyeceğini **Grammar** nesnelerinden öğrenir:
-`DictationGrammar` serbest konuşma için, `Choices` ile kurulan dil bilgisi sabit komutlar içindir.
-İkisi de `IDisposable` olduğundan form kapanırken serbest bırakılır.
+`SpeechSynthesizer` metni sese, `SpeechRecognitionEngine` sesi metne çevirir. Tanıma motoru neyi
+dinleyeceğini **Grammar** nesnelerinden öğrenir: `DictationGrammar` serbest konuşma, `Choices` ile
+kurulan dil bilgisi sabit komutlar içindir. Bu uygulamada Vosk modeli yoksa ve Windows tanıma paketi
+varsa `SapiRecognitionEngine` devreye girer.
 
 ### Asenkron ses olayları
-`SpeakAsync` ve `RecognizeAsync(RecognizeMode.Multiple)` hemen geri döner; sonuçlar olaylarla bildirilir,
-arayüz donmaz.
-
-| Olay | Kullanımı |
+| Akış | Nasıl çalışır |
 |---|---|
-| `SpeakProgress` | Okunan kelimeyi vurgulama |
-| `SpeakCompleted` | Durumu "Beklemede" yapma, hata bildirme |
-| `SpeechRecognized` | Transkript ve sesli komut |
-| `AudioLevelUpdated` | Mikrofon seviye çubuğu |
-| `AudioSignalProblemOccurred` | "Çok gürültülü", "çok kısık" uyarıları |
-| `RecognizeCompleted` | Hata ile sonlanan dinlemeyi yakalama |
+| SAPI okuma | `SpeakAsync` hemen döner; `SpeakProgress` kelimeyi, `SpeakCompleted` bitişi bildirir |
+| OneCore okuma | `await` ile sentez; kelime zamanları (`SpeechCue`) zamanlayıcıyla çalma konumuna eşlenir |
+| Vosk tanıma | NAudio `DataAvailable` → `Channel` → arka plan görevi → sonuç olayları |
+| SAPI tanıma | `RecognizeAsync(Multiple)`, `SpeechRecognized`, `AudioLevelUpdated` |
 
-Olaylar arayüze `OnUi` yöntemiyle, gerekirse `BeginInvoke` kullanılarak aktarılır. WAV kaydı ayrı bir
-sentezleyiciyle `Task.Run` içinde yapılır ve `await` ile beklenir.
+Olaylar arayüze `OnUi` ile, gerekirse `BeginInvoke` kullanılarak aktarılır.
 
-### Command tasarım deseni
-| Rol | Sınıf |
+### Tasarım desenleri
+| Desen | Nerede |
 |---|---|
-| Command | `IVoiceCommand` |
-| ConcreteCommand | `ClearScreenCommand`, `ReadTextCommand`, `StopListeningCommand` |
-| Invoker | `VoiceCommandDispatcher` |
-| Receiver | `IVoiceCommandTarget` (`MainForm`) |
-| Client | `MainForm` kurucusu |
+| **Command** | `IVoiceCommand` (komut), `VoiceCommandDispatcher` (invoker), `IVoiceCommandTarget` = `MainForm` (receiver) |
+| **Strategy** | `ISpeechEngine` ve `IRecognitionEngine` uygulamaları |
+| **Facade** | `TextToSpeechService`, `SpeechToTextService` |
+| **Observer** | C# olayları |
 
-Yeni komut eklemek için yeni bir sınıf yazılıp dağıtıcıya verilir; tanıma ve eşleştirme kodu değişmez
-(**Açık/Kapalı ilkesi**). Hedefte yeni bir işlem gerekiyorsa arayüze o yöntem eklenir.
+Kalıtım ve çok biçimlilik örneği: `AnimatedControl` tabanından türeyen kontroller `Step` ve `OnPaint`
+yöntemlerini kendilerine göre ezer.
 
 ### Sözlü savunma için kısa sorular
-- **Neden servis sınıfları?** Form yalnızca arayüzle ilgilenir; ses motoru ayrıntıları tek yerdedir (tek sorumluluk).
-- **Duraklatılmışken Durdur neden `Resume` de çağırıyor?** Duraklatılmış motor iptali işleyemez.
-- **`WordLocator` neden var?** Motor metni içeride XML'e çevirdiği için `&`, `<` gibi karakterlerde `CharacterPosition` kayabiliyor.
-- **Neden okuma sırasında metin kutusu salt okunur?** Metin değişirse vurgu konumları bozulur.
+- **Yeni bir tanıma motoru nasıl eklenir?** `IRecognitionEngine` uygulanır, `SpeechToTextService` onu seçer; arayüz değişmez.
+- **Duraklatılmışken Durdur neden `Resume` de çağırıyor?** Duraklatılmış SAPI motoru iptali işleyemez.
+- **`WordLocator` neden var?** Motor metni XML'e çevirdiği için `&`, `<` gibi karakterlerde konum kayabiliyor.
+- **Modeller neden `ProgramData`'da?** Yerel Vosk kütüphanesi Türkçe karakterli klasör yollarında sorun çıkarabilir.
 - **Uygulama kendi sesini duyarsa?** Okuma sürerken dikte yazılmaz, "Metni oku" komutu çalışmaz.
 
-## 🧾 Git Commit Geçmişi Planı
+## 🧾 Git Commit Geçmişi
 
-| # | Mesaj | İçerik |
-|---|---|---|
-| 1 | `chore: .NET 8 WinForms çözüm iskeleti, System.Speech ve .gitignore` | `.sln`, `SpeechApp.csproj`, `.gitignore` |
-| 2 | `feat(tts): seslendirme servisi, kelime takibi ve WAV dışa aktarma` | `TextToSpeechService`, `WordLocator` |
-| 3 | `feat(stt): konuşma tanıma servisi, transkript modeli ve sesli komutlar` | `SpeechToTextService`, `RecognizerSelector`, `Models`, `Commands` |
-| 4 | `feat(ui): ses-metin stüdyosu arayüzü ve durum göstergeleri` | `Program`, `MainForm`, `MainForm.Designer` |
-| 5 | `test: servis testleri; docs: README ve ekran görüntüleri` | `tests`, `README.md`, `docs` |
+| Aşama | İçerik |
+|---|---|
+| İlk sürüm (5 commit) | iskelet → TTS → STT ve komutlar → arayüz → test ve belgeler |
+| İkinci sürüm | çok dilli motorlar → yeni arayüz ve temalar → test ve belgeler |
 
 ## ⚠ Bilinen Sınırlamalar / Geliştirme Notları
 - Yalnızca Windows'ta çalışır.
-- Türkçe konuşma tanıma desteklenmez (Windows'ta paket yoktur); İngilizce tanıyıcıyla Türkçe konuşma doğru yazılmaz.
-- Türkçe SAPI sesi yüklü değilse Türkçe metin yabancı aksanla okunur.
-- Dikte doğruluğu mikrofona, gürültüye ve telaffuza bağlıdır; internet tabanlı servisler kadar başarılı değildir.
-- Konuşma tanıma akışı, tanıma paketi bulunmayan geliştirme bilgisayarında canlı olarak denenememiştir.
+- Küçük Vosk modelleri kullanılır: gürültüde ve özel adlarda hata yapabilir; noktalama üretmez.
+- Okuma, yalnızca o dilin sesi Windows'ta yüklüyse doğru telaffuz edilir.
+- Almanca, Fransızca ve İspanyolca modellerin yüklendiği test edildi; tanıma doğrulukları ölçülmedi.
 - Hoparlör sesi mikrofona dönebilir; kulaklık önerilir.
 
 ---
