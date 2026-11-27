@@ -1,8 +1,10 @@
-using System.Speech.Synthesis;
+using System.Globalization;
 using System.Text;
 using SpeechApp.Commands;
 using SpeechApp.Models;
 using SpeechApp.Services;
+using SpeechApp.Services.Tts;
+using SpeechApp.UI;
 
 namespace SpeechApp;
 
@@ -11,16 +13,19 @@ public partial class MainForm : Form, IVoiceCommandTarget
     /// <summary>Bu güven skorunun altındaki komutlar yanlışlıkla çalışmasın diye yok sayılır.</summary>
     private const float CommandConfidenceThreshold = 0.55f;
 
+    private readonly AppSettings _settings = AppSettings.Load();
     private readonly TextToSpeechService? _tts;
     private readonly SpeechToTextService _stt = new();
     private readonly VoiceCommandDispatcher _dispatcher;
     private readonly List<TranscriptEntry> _transcript = [];
+    private readonly System.Windows.Forms.Timer _fadeIn = new() { Interval = 15 };
 
-    private bool _hasHighlight;
-    private bool _exporting;
+    private CancellationTokenSource? _download;
+    private bool _hasHighlight, _exporting, _preparing;
 
     public MainForm()
     {
+        Theme.Set(_settings.DarkTheme, _settings.Accent);
         InitializeComponent();
 
         _dispatcher = new VoiceCommandDispatcher(
@@ -33,81 +38,160 @@ public partial class MainForm : Form, IVoiceCommandTarget
         try
         {
             _tts = new TextToSpeechService();
-            LoadVoices();
+            cmbVoices.Items.AddRange(_tts.Voices.Cast<object>().ToArray());
             _tts.StateChanged += (_, _) => OnUi(UpdateTtsUi);
             _tts.WordSpoken += (_, e) => OnUi(() => HighlightWord(e.Start, e.Length));
             _tts.Failed += (_, ex) => OnUi(() => ShowError("Seslendirme sırasında hata oluştu.", ex));
         }
         catch (Exception ex)
         {
-            _tts?.Dispose();
             _tts = null;
             lblVoiceInfo.Text = "Konuşma motoru kullanılamıyor: " + ex.Message;
         }
 
         _stt.Recognized += (_, entry) => OnUi(() => HandleRecognized(entry));
-        _stt.AudioLevelChanged += (_, level) => OnUi(() => prgAudioLevel.Value = Math.Clamp(level, 0, 100));
+        _stt.PartialRecognized += (_, text) => OnUi(() => lblPartial.Text = text.Length > 0 ? text + " …" : "");
+        _stt.AudioLevelChanged += (_, level) => OnUi(() => { vuMeter.Level = level; btnMic.Level = level; });
         _stt.ListeningChanged += (_, _) => OnUi(UpdateSttUi);
-        _stt.Problem += (_, message) => OnUi(() => SetStatus("Mikrofon uyarısı: " + message));
+        _stt.Problem += (_, message) => OnUi(() => toast.Show(message, false));
+
+        ApplySettings();
+        _fadeIn.Tick += (_, _) =>
+        {
+            Opacity = Math.Min(1, Opacity + 0.08);
+            if (Opacity >= 1) _fadeIn.Stop();
+        };
+    }
+
+    private SpeechLanguage Language => LanguageCatalog.All[chipLanguage.SelectedIndex];
+
+    private CultureInfo Culture => CultureInfo.GetCultureInfo(Language.CultureName);
+
+    // ───────────────────────── Başlangıç ve görünüm ─────────────────────────
+
+    private void ApplySettings()
+    {
+        chipLanguage.Items = LanguageCatalog.All.Select(l => l.Code.ToUpperInvariant()).ToArray();
+        chipLanguage.SelectedIndex = LanguageCatalog.All.ToList().IndexOf(LanguageCatalog.Find(_settings.Language));
+        swatches.SelectedIndex = Theme.AccentIndex;
+        sldRate.Value = _settings.Rate;
+        sldVolume.Value = _settings.Volume;
+        UpdateSliderLabels();
+        rtbText.Font = new Font("Segoe UI", Math.Clamp(_settings.FontSize, 10f, 24f));
+        chkVoiceCommands.Checked = _settings.VoiceCommands;
+        rtbText.Text = Language.SampleText;
+
+        chipLanguage.SelectedIndexChanged += async (_, _) => await ChangeLanguageAsync();
+        swatches.SelectedIndexChanged += (_, _) => ApplyTheme(Theme.Dark, swatches.SelectedIndex);
     }
 
     protected override void OnLoad(EventArgs e)
     {
         base.OnLoad(e);
-        UpdateTtsUi();
-        InitializeRecognition();
-        SetStatus(_tts is null ? "Konuşma motoru bulunamadı." : "Hazır.");
+        ApplyTheme(Theme.Dark, Theme.AccentIndex);
+        Opacity = 0;
+        _fadeIn.Start();
+    }
+
+    protected override async void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        btnSpeak.Focus();
+        await ChangeLanguageAsync();
+    }
+
+    private void ApplyTheme(bool dark, int accent)
+    {
+        Theme.Set(dark, accent);
+        SuspendLayout();
+        Theme.Apply(this);
+        lblPartial.ForeColor = Theme.Colors.Accent;
+        btnTheme.Glyph = dark ? "" : "";
+        btnTheme.AccessibleName = dark ? "Açık temaya geç" : "Koyu temaya geç";
+        rtbText.SelectAll();
+        rtbText.SelectionColor = Theme.Colors.Text;
+        rtbText.SelectionBackColor = Theme.Colors.Field;
+        rtbText.Select(0, 0);
+        _hasHighlight = false;
+        ResumeLayout();
+        if (IsHandleCreated) Theme.ApplyNative(this, rtbText, txtDictation, gridTranscript);
+        Invalidate(true);
+    }
+
+    private void btnTheme_Click(object? sender, EventArgs e) => ApplyTheme(!Theme.Dark, Theme.AccentIndex);
+
+    private async Task ChangeLanguageAsync()
+    {
+        var language = Language;
+        _tts?.Stop();
+        _download?.Cancel();
+
+        // Kullanıcının kendi metnine dokunma; yalnızca örnek metni çevir.
+        if (string.IsNullOrWhiteSpace(rtbText.Text) || LanguageCatalog.IsSample(rtbText.Text))
+            rtbText.Text = language.SampleText;
+
+        SelectVoiceFor(language);
+        await InitializeRecognitionAsync();
+    }
+
+    private void SelectVoiceFor(SpeechLanguage language)
+    {
+        if (_tts is null) return;
+        if (_tts.FindVoice(language.Code) is { } voice)
+        {
+            cmbVoices.SelectedItem = voice;
+            lblVoiceInfo.Text = $"{language.DisplayName} sesi hazır.";
+            return;
+        }
+        if (cmbVoices.SelectedIndex < 0) cmbVoices.SelectedIndex = 0;
+        lblVoiceInfo.Text = $"{language.DisplayName} sesi yüklü değil: Ayarlar > Saat ve dil > Konuşma > Ses ekle.";
     }
 
     // ───────────────────────── Text-to-Speech ─────────────────────────
 
-    private sealed record VoiceItem(VoiceInfo Voice)
-    {
-        public override string ToString() => $"{Voice.Name} ({Voice.Culture.Name})";
-    }
-
-    private void LoadVoices()
-    {
-        var voices = _tts!.GetVoices().ToList();
-        if (voices.Count == 0)
-            throw new InvalidOperationException("Sistemde yüklü ses paketi yok.");
-
-        cmbVoices.Items.AddRange(voices.Select(v => (object)new VoiceItem(v)).ToArray());
-
-        // Varsa Türkçe sesi, yoksa motorun varsayılanını seç.
-        var preferred = voices.FirstOrDefault(TextToSpeechService.IsTurkish)
-                        ?? voices.FirstOrDefault(v => v.Name == _tts.CurrentVoiceName)
-                        ?? voices[0];
-        cmbVoices.SelectedIndex = voices.IndexOf(preferred);
-
-        lblVoiceInfo.Text = voices.Any(TextToSpeechService.IsTurkish)
-            ? $"{voices.Count} ses paketi bulundu."
-            : "Türkçe ses paketi yok: Türkçe metin yabancı aksanla okunur.";
-    }
-
     private void cmbVoices_SelectedIndexChanged(object? sender, EventArgs e)
     {
-        if (_tts is null || cmbVoices.SelectedItem is not VoiceItem item) return;
-        try
-        {
-            _tts.SelectVoice(item.Voice.Name);
-        }
-        catch (Exception ex)
-        {
-            ShowError("Ses seçilemedi.", ex);
-        }
+        if (_tts is not null && cmbVoices.SelectedItem is VoiceOption voice)
+            _tts.Voice = voice;
     }
 
-    private void trkRate_ValueChanged(object? sender, EventArgs e)
+    private void sldRate_ValueChanged(object? sender, EventArgs e)
     {
-        lblRate.Text = $"Hız: {trkRate.Value}";
-        if (_tts is not null) _tts.Rate = trkRate.Value;
+        if (_tts is not null) _tts.Rate = sldRate.Value;
+        UpdateSliderLabels();
     }
 
-    private void trkVolume_ValueChanged(object? sender, EventArgs e)
+    private void sldVolume_ValueChanged(object? sender, EventArgs e)
     {
-        lblVolume.Text = $"Ses düzeyi: {trkVolume.Value}";
-        if (_tts is not null) _tts.Volume = trkVolume.Value;
+        if (_tts is not null) _tts.Volume = sldVolume.Value;
+        UpdateSliderLabels();
+    }
+
+    private void UpdateSliderLabels()
+    {
+        lblRate.Text = $"Hız   {sldRate.Value:+0;-0;0}";
+        lblVolume.Text = $"Ses düzeyi   %{sldVolume.Value}";
+        if (_tts is null) return;
+        _tts.Rate = sldRate.Value;
+        _tts.Volume = sldVolume.Value;
+    }
+
+    private void btnFontSmaller_Click(object? sender, EventArgs e) => ResizeFont(-1);
+    private void btnFontLarger_Click(object? sender, EventArgs e) => ResizeFont(+1);
+
+    private void ResizeFont(int delta)
+    {
+        float size = Math.Clamp(rtbText.Font.Size + delta, 10f, 24f);
+        rtbText.Font = new Font("Segoe UI", size);
+    }
+
+    private void rtbText_KeyDown(object? sender, KeyEventArgs e)
+    {
+        // Yapıştırılan metin biçimsiz gelsin; aksi halde başka renk/yazı tipi taşınır.
+        bool paste = (e.Control && e.KeyCode == Keys.V) || (e.Shift && e.KeyCode == Keys.Insert);
+        if (!paste || rtbText.ReadOnly || !Clipboard.ContainsText()) return;
+        rtbText.SelectedText = Clipboard.GetText();
+        e.SuppressKeyPress = true;
     }
 
     private void btnSpeak_Click(object? sender, EventArgs e) => SpeakText(rtbText.Text);
@@ -117,7 +201,7 @@ public partial class MainForm : Form, IVoiceCommandTarget
         if (_tts is null) return;
         if (string.IsNullOrWhiteSpace(text))
         {
-            SetStatus("Okunacak metin yok. Önce bir şeyler yazın.");
+            toast.Show("Okunacak metin yok. Önce bir şeyler yazın.", false);
             return;
         }
 
@@ -159,7 +243,7 @@ public partial class MainForm : Form, IVoiceCommandTarget
         string text = rtbText.Text;
         if (string.IsNullOrWhiteSpace(text))
         {
-            SetStatus("Kaydedilecek metin yok.");
+            toast.Show("Kaydedilecek metin yok.", false);
             return;
         }
 
@@ -173,22 +257,20 @@ public partial class MainForm : Form, IVoiceCommandTarget
         _exporting = true;
         UpdateTtsUi();
         SetStatus("WAV dosyası oluşturuluyor…");
-        string result = "WAV kaydedildi: " + dialog.FileName;
         try
         {
             await _tts.ExportToWaveAsync(text, dialog.FileName);
+            toast.Show("WAV kaydedildi: " + Path.GetFileName(dialog.FileName));
         }
         catch (Exception ex)
         {
-            result = "WAV dosyası kaydedilemedi.";
-            ShowError(result, ex);
+            ShowError("WAV dosyası kaydedilemedi.", ex);
         }
         finally
         {
             _exporting = false;
             UpdateTtsUi();
         }
-        SetStatus(result);
     }
 
     private void HighlightWord(int start, int length)
@@ -198,9 +280,11 @@ public partial class MainForm : Form, IVoiceCommandTarget
         ClearHighlight();
         rtbText.Select(start, length);
         rtbText.SelectionBackColor = Color.Yellow;
+        rtbText.SelectionColor = Color.Black;
         rtbText.ScrollToCaret();
         rtbText.Select(start + length, 0);
         _hasHighlight = true;
+        progressReading.Value = (float)(start + length) / Math.Max(1, rtbText.TextLength);
     }
 
     private void ClearHighlight()
@@ -209,7 +293,8 @@ public partial class MainForm : Form, IVoiceCommandTarget
 
         int caret = rtbText.SelectionStart;
         rtbText.SelectAll();
-        rtbText.SelectionBackColor = rtbText.BackColor;
+        rtbText.SelectionBackColor = Theme.Colors.Field;
+        rtbText.SelectionColor = Theme.Colors.Text;
         rtbText.Select(Math.Min(caret, rtbText.TextLength), 0);
         _hasHighlight = false;
     }
@@ -220,70 +305,122 @@ public partial class MainForm : Form, IVoiceCommandTarget
         bool ready = _tts is not null;
         bool idle = state == TtsState.Idle;
 
-        if (idle) ClearHighlight();
+        if (idle)
+        {
+            ClearHighlight();
+            progressReading.Value = 0;
+        }
 
         btnSpeak.Enabled = ready && idle;
         btnPauseResume.Enabled = ready && !idle;
-        btnPauseResume.Text = state == TtsState.Paused ? "▶ Devam Et" : "⏸ Duraklat";
+        btnPauseResume.Text = state == TtsState.Paused ? "Devam Et" : "Duraklat";
+        btnPauseResume.Glyph = state == TtsState.Paused ? "" : "";
         btnStop.Enabled = ready && !idle;
         btnExportWav.Enabled = ready && idle && !_exporting;
         cmbVoices.Enabled = ready && idle;
         rtbText.ReadOnly = !idle; // okuma sırasında metin değişirse vurgu konumları kayar
-        rtbText.BackColor = Color.White;
+        rtbText.BackColor = Theme.Colors.Field;
 
-        (lblTtsState.Text, lblTtsState.BackColor) = state switch
+        (pillTts.Text, pillTts.State) = state switch
         {
-            TtsState.Speaking => ("🔊 OKUNUYOR", Color.FromArgb(198, 239, 206)),
-            TtsState.Paused => ("⏸ DURAKLATILDI", Color.FromArgb(255, 235, 156)),
-            _ when !ready => ("✖ KULLANILAMIYOR", Color.FromArgb(255, 199, 206)),
-            _ => ("● Beklemede", Color.FromArgb(230, 230, 230))
+            TtsState.Speaking => ("OKUNUYOR", PillState.Active),
+            TtsState.Paused => ("DURAKLATILDI", PillState.Waiting),
+            _ when !ready => ("KULLANILAMIYOR", PillState.Error),
+            _ => ("Beklemede", PillState.Idle)
         };
+        vizTts.Mode = state == TtsState.Speaking ? VisualizerMode.Speaking : VisualizerMode.Idle;
 
         SetStatus(state switch
         {
             TtsState.Speaking => "Metin okunuyor…",
             TtsState.Paused => "Okuma duraklatıldı.",
-            _ => "Hazır."
+            _ => "Hazır.   F5 oku · F6 duraklat · Esc durdur · Ctrl+M mikrofon"
         });
     }
 
     // ───────────────────────── Speech-to-Text ─────────────────────────
 
-    private void InitializeRecognition()
+    private async Task InitializeRecognitionAsync()
     {
-        if (_stt.Initialize(_dispatcher.GetPhrases))
+        var language = Language;
+        _preparing = true;
+        lblSttInfo.Text = $"{language.DisplayName} tanıma motoru hazırlanıyor…";
+        UpdateSttUi();
+
+        await _stt.SetLanguageAsync(language, _dispatcher.GetPhrases(Culture));
+        if (IsDisposed || language != Language) return; // bu arada dil değişmiş
+
+        _preparing = false;
+        if (_stt.IsAvailable)
         {
-            var culture = _stt.Culture!;
             _stt.SetCommandsEnabled(chkVoiceCommands.Checked);
-            var phrases = string.Join(" · ", _dispatcher.GetPhrases(culture).Select(p => $"\"{p}\""));
-            lblSttInfo.Text = $"Tanıma dili: {culture.DisplayName}\nKomutlar: {phrases}";
+            var phrases = string.Join("  ·  ", _dispatcher.GetPhrases(Culture).Select(p => $"“{p}”"));
+            lblSttInfo.Text = $"{language.DisplayName}  ·  {_stt.EngineName}  ·  çevrimdışı\n{phrases}";
         }
         else
         {
-            lblSttInfo.Text = "Konuşma tanıma devre dışı. " + _stt.UnavailableReason;
+            lblSttInfo.Text = _stt.UnavailableReason;
         }
         UpdateSttUi();
+        UpdateTtsUi();
     }
 
-    private void btnRetry_Click(object? sender, EventArgs e)
+    private async void btnRetry_Click(object? sender, EventArgs e) => await InitializeRecognitionAsync();
+
+    private async void btnDownload_Click(object? sender, EventArgs e)
     {
-        InitializeRecognition();
-        SetStatus(_stt.IsAvailable ? "Konuşma tanıma hazır." : "Konuşma tanıma hâlâ kullanılamıyor.");
+        var language = Language;
+        var download = new CancellationTokenSource();
+        _download = download;
+        btnDownload.Enabled = false;
+        var progress = new Progress<int>(percent =>
+        {
+            if (download.IsCancellationRequested) return;
+            progressDownload.Value = percent / 100f;
+            lblSttInfo.Text = $"{language.DisplayName} modeli indiriliyor… %{percent}";
+        });
+        progressDownload.Visible = true;
+
+        try
+        {
+            await _stt.DownloadModelAsync(language, progress, download.Token);
+            download.Cancel(); // gecikmeli ilerleme bildirimleri metni ezmesin
+            toast.Show($"{language.DisplayName} modeli kuruldu.");
+            if (language == Language) await InitializeRecognitionAsync();
+        }
+        catch (OperationCanceledException) when (download.IsCancellationRequested)
+        {
+            // Dil değiştirildi veya pencere kapatıldı.
+        }
+        catch (Exception ex)
+        {
+            ShowError("Model indirilemedi. İnternet bağlantınızı kontrol edin.", ex);
+        }
+        finally
+        {
+            if (!IsDisposed)
+            {
+                progressDownload.Visible = false;
+                progressDownload.Value = 0;
+                btnDownload.Enabled = true;
+                if (_download == download) _download = null;
+            }
+            download.Dispose();
+        }
     }
 
-    private void btnStartListening_Click(object? sender, EventArgs e)
+    private void btnMic_Click(object? sender, EventArgs e)
     {
         try
         {
-            _stt.Start();
+            if (_stt.IsListening) _stt.Stop();
+            else if (_stt.IsAvailable) _stt.Start();
         }
         catch (Exception ex)
         {
             ShowError("Dinleme başlatılamadı.", ex);
         }
     }
-
-    private void btnStopListening_Click(object? sender, EventArgs e) => _stt.Stop();
 
     private void chkVoiceCommands_CheckedChanged(object? sender, EventArgs e)
     {
@@ -293,22 +430,20 @@ public partial class MainForm : Form, IVoiceCommandTarget
 
     private void HandleRecognized(TranscriptEntry entry)
     {
-        var command = chkVoiceCommands.Checked && _stt.Culture is { } culture
-            ? _dispatcher.Find(entry.Text, culture)
-            : null;
+        var command = chkVoiceCommands.Checked ? _dispatcher.Find(entry.Text, Culture) : null;
 
         if (command is not null)
         {
             if (entry.Confidence < CommandConfidenceThreshold)
             {
-                SetStatus($"Komut net anlaşılamadı ({entry.ConfidenceText}): {command.Name}");
+                toast.Show($"Komut net anlaşılamadı ({entry.ConfidenceText}): {command.Name}", false);
                 return;
             }
             if (!command.CanExecute()) return;
 
             AddTranscript(entry with { IsCommand = true });
             command.Execute();
-            SetStatus("Sesli komut çalıştırıldı: " + command.Name);
+            toast.Show("Sesli komut: " + command.Name);
             return;
         }
 
@@ -322,18 +457,35 @@ public partial class MainForm : Form, IVoiceCommandTarget
     private void AddTranscript(TranscriptEntry entry)
     {
         _transcript.Add(entry);
-        var item = new ListViewItem([entry.TimeText, entry.ConfidenceText, entry.KindText, entry.Text]);
-        lvTranscript.Items.Add(item);
-        item.EnsureVisible();
-        btnExportTranscript.Enabled = true;
+        int row = gridTranscript.Rows.Add(entry.TimeText, entry.ConfidenceText, entry.KindText, entry.Text);
+        gridTranscript.FirstDisplayedScrollingRowIndex = row;
+        gridTranscript.ClearSelection();
+        btnExportTranscript.Enabled = btnCopy.Enabled = true;
+    }
+
+    private void btnCopy_Click(object? sender, EventArgs e)
+    {
+        string text = txtDictation.Text.Length > 0
+            ? txtDictation.Text
+            : string.Join(Environment.NewLine, _transcript.Select(t => t.ToLine()));
+        if (text.Length == 0) return;
+        try
+        {
+            Clipboard.SetText(text);
+            toast.Show("Panoya kopyalandı.");
+        }
+        catch (System.Runtime.InteropServices.ExternalException ex)
+        {
+            ShowError("Pano başka bir uygulama tarafından kullanılıyor.", ex);
+        }
     }
 
     private void btnClearTranscript_Click(object? sender, EventArgs e)
     {
         txtDictation.Clear();
         _transcript.Clear();
-        lvTranscript.Items.Clear();
-        btnExportTranscript.Enabled = false;
+        gridTranscript.Rows.Clear();
+        btnExportTranscript.Enabled = btnCopy.Enabled = false;
         SetStatus("Transkript temizlendi.");
     }
 
@@ -349,7 +501,7 @@ public partial class MainForm : Form, IVoiceCommandTarget
         try
         {
             File.WriteAllLines(dialog.FileName, _transcript.Select(t => t.ToLine()), Encoding.UTF8);
-            SetStatus("Transkript kaydedildi: " + dialog.FileName);
+            toast.Show("Transkript kaydedildi: " + Path.GetFileName(dialog.FileName));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -359,21 +511,26 @@ public partial class MainForm : Form, IVoiceCommandTarget
 
     private void UpdateSttUi()
     {
-        bool available = _stt.IsAvailable;
+        bool available = _stt.IsAvailable && !_preparing;
         bool listening = _stt.IsListening;
 
-        btnStartListening.Enabled = available && !listening;
-        btnStopListening.Enabled = available && listening;
+        btnMic.Enabled = available;
+        btnMic.Listening = listening;
         chkVoiceCommands.Enabled = available;
-        btnRetry.Visible = !available;
+        // İndirme düğmesi varken aynı yeri paylaşır; model yoksa indirme zaten yeniden dener.
+        btnRetry.Visible = !available && !_preparing && !_stt.CanDownloadModel;
+        btnDownload.Visible = _stt.CanDownloadModel && !_preparing;
+        vuMeter.Mode = listening ? VisualizerMode.Listening : VisualizerMode.Idle;
+        if (!listening) lblPartial.Text = "";
 
-        (lblSttState.Text, lblSttState.BackColor) =
-            !available ? ("✖ KULLANILAMIYOR", Color.FromArgb(255, 199, 206))
-            : listening ? ("🎙 DİNLİYOR", Color.FromArgb(198, 239, 206))
-            : ("● Beklemede", Color.FromArgb(230, 230, 230));
+        (pillStt.Text, pillStt.State) =
+            _preparing ? ("Hazırlanıyor", PillState.Waiting)
+            : !available ? ("KULLANILAMIYOR", PillState.Error)
+            : listening ? ("DİNLİYOR", PillState.Active)
+            : ("Beklemede", PillState.Idle);
 
-        if (listening) SetStatus("Mikrofon dinleniyor…");
-        else if (available) SetStatus("Dinleme durduruldu.");
+        if (listening) SetStatus("Mikrofon dinleniyor… Konuşabilirsiniz.");
+        else if (available) SetStatus("Dinlemek için mikrofon düğmesine basın (Ctrl+M).");
     }
 
     // ───────────────────────── IVoiceCommandTarget ─────────────────────────
@@ -396,10 +553,22 @@ public partial class MainForm : Form, IVoiceCommandTarget
 
     // ───────────────────────── Ortak ─────────────────────────
 
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        switch (keyData)
+        {
+            case Keys.F5: btnSpeak.PerformClick(); return true;
+            case Keys.F6: btnPauseResume.PerformClick(); return true;
+            case Keys.Escape when !cmbVoices.DroppedDown: btnStop.PerformClick(); return true;
+            case Keys.Control | Keys.M: btnMic.PerformClick(); return true;
+            default: return base.ProcessCmdKey(ref msg, keyData);
+        }
+    }
+
     /// <summary>Ses olayları arayüz dışı bir iş parçacığından gelirse UI iş parçacığına aktarır.</summary>
     private void OnUi(Action action)
     {
-        if (IsDisposed || Disposing) return;
+        if (IsDisposed || Disposing || !IsHandleCreated) return;
         if (InvokeRequired) BeginInvoke(action);
         else action();
     }
@@ -418,7 +587,7 @@ public partial class MainForm : Form, IVoiceCommandTarget
         if (_exporting && e.CloseReason == CloseReason.UserClosing)
         {
             e.Cancel = true;
-            SetStatus("WAV kaydı bitmeden kapatılamaz, lütfen bekleyin.");
+            toast.Show("WAV kaydı bitmeden kapatılamaz, lütfen bekleyin.", false);
             return;
         }
         base.OnFormClosing(e);
@@ -426,6 +595,17 @@ public partial class MainForm : Form, IVoiceCommandTarget
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        _settings.DarkTheme = Theme.Dark;
+        _settings.Accent = Theme.AccentIndex;
+        _settings.Language = Language.Code;
+        _settings.Rate = sldRate.Value;
+        _settings.Volume = sldVolume.Value;
+        _settings.FontSize = rtbText.Font.Size;
+        _settings.VoiceCommands = chkVoiceCommands.Checked;
+        _settings.Save();
+
+        _download?.Cancel();
+        _fadeIn.Dispose();
         _stt.Dispose();
         _tts?.Dispose();
         base.OnFormClosed(e);
