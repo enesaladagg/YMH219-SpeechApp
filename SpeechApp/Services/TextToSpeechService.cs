@@ -1,162 +1,96 @@
-using System.Speech.Synthesis;
+using SpeechApp.Services.Tts;
 
 namespace SpeechApp.Services;
 
-public enum TtsState { Idle, Speaking, Paused }
-
-/// <summary>Okunmakta olan kelimenin kaynak metindeki yeri.</summary>
-public sealed class WordSpokenEventArgs(int start, int length) : EventArgs
-{
-    public int Start { get; } = start;
-    public int Length { get; } = length;
-}
-
 /// <summary>
-/// SpeechSynthesizer için sarmalayıcı (wrapper). Arayüz, System.Speech ayrıntılarını bilmez;
-/// yalnızca bu sınıfın yöntemlerini çağırır ve olaylarını dinler.
+/// Facade: arayüz hangi motorun (SAPI veya OneCore) çalıştığını bilmez; çağrılar seçilen sesin motoruna yönlendirilir.
 /// </summary>
 public sealed class TextToSpeechService : IDisposable
 {
-    private readonly SpeechSynthesizer _synthesizer = new();
-    private Prompt? _currentPrompt;
-    private string _currentText = string.Empty;
-    private int _searchFrom;
+    private readonly List<ISpeechEngine> _engines = [];
+    private ISpeechEngine? _active;
+    private int _volume = 100;
 
     public TextToSpeechService()
     {
-        _synthesizer.SetOutputToDefaultAudioDevice();
-        _synthesizer.SpeakProgress += OnSpeakProgress;
-        _synthesizer.SpeakCompleted += OnSpeakCompleted;
+        TryAdd(() => new OneCoreSpeechEngine());
+        TryAdd(() => new SapiSpeechEngine());
+        Voices = _engines.SelectMany(SafeVoices).ToList();
+        if (Voices.Count == 0)
+            throw new InvalidOperationException("Sistemde kullanılabilir ses paketi yok.");
+        Voice = Voices[0];
     }
 
-    public TtsState State { get; private set; } = TtsState.Idle;
+    public IReadOnlyList<VoiceOption> Voices { get; }
+    public VoiceOption Voice { get; set; }
+    public int Rate { get; set; }
+    public TtsState State => _active?.State ?? TtsState.Idle;
+
+    public int Volume
+    {
+        get => _volume;
+        set
+        {
+            _volume = Math.Clamp(value, 0, 100);
+            foreach (var engine in _engines) engine.Volume = _volume;
+        }
+    }
 
     public event EventHandler? StateChanged;
     public event EventHandler<WordSpokenEventArgs>? WordSpoken;
     public event EventHandler<Exception>? Failed;
 
-    public int Rate
-    {
-        get => _synthesizer.Rate;
-        set => _synthesizer.Rate = Math.Clamp(value, -10, 10);
-    }
+    /// <summary>Verilen dilde yüklü ilk ses; yoksa null.</summary>
+    public VoiceOption? FindVoice(string language) => Voices.FirstOrDefault(v => v.Language == language);
 
-    public int Volume
-    {
-        get => _synthesizer.Volume;
-        set => _synthesizer.Volume = Math.Clamp(value, 0, 100);
-    }
-
-    public string CurrentVoiceName => _synthesizer.Voice.Name;
-
-    public IReadOnlyList<VoiceInfo> GetVoices() =>
-        _synthesizer.GetInstalledVoices()
-            .Where(v => v.Enabled)
-            .Select(v => v.VoiceInfo)
-            .ToList();
-
-    public void SelectVoice(string name) => _synthesizer.SelectVoice(name);
-
-    /// <summary>Metni arka planda (asenkron) okur; arayüz donmaz.</summary>
     public void Speak(string text)
     {
         if (string.IsNullOrWhiteSpace(text))
             throw new ArgumentException("Okunacak metin boş.", nameof(text));
 
         Stop();
-        _currentText = text;
-        _searchFrom = 0;
-        _currentPrompt = _synthesizer.SpeakAsync(text);
-        SetState(TtsState.Speaking);
+        _active = EngineOf(Voice);
+        _active.Speak(text, Voice, Rate);
     }
 
-    public void Pause()
-    {
-        if (State != TtsState.Speaking) return;
-        _synthesizer.Pause();
-        SetState(TtsState.Paused);
-    }
+    public void Pause() => _active?.Pause();
+    public void Resume() => _active?.Resume();
+    public void Stop() => _active?.Stop();
 
-    public void Resume()
-    {
-        if (State != TtsState.Paused) return;
-        _synthesizer.Resume();
-        SetState(TtsState.Speaking);
-    }
-
-    public void Stop()
-    {
-        // Eski prompt'tan gecikmeli gelen olaylar yok sayılsın diye önce referansı bırak.
-        _currentPrompt = null;
-        _synthesizer.SpeakAsyncCancelAll();
-        // Duraklatılmış motor iptali işlemez ve Dispose'da kilitlenebilir; mutlaka devam ettir.
-        if (State == TtsState.Paused)
-            _synthesizer.Resume();
-        SetState(TtsState.Idle);
-    }
-
-    /// <summary>
-    /// Metni .wav dosyasına yazar. Ekrandaki okumayı etkilememek için ayrı bir sentezleyici
-    /// kullanılır ve iş parçacığı havuzunda çalıştırılır.
-    /// </summary>
     public Task ExportToWaveAsync(string text, string path)
     {
         if (string.IsNullOrWhiteSpace(text))
             throw new ArgumentException("Kaydedilecek metin boş.", nameof(text));
+        return EngineOf(Voice).ExportToWaveAsync(text, Voice, Rate, Volume, path);
+    }
 
-        string voice = CurrentVoiceName;
-        int rate = Rate;
-        int volume = Volume;
+    private ISpeechEngine EngineOf(VoiceOption voice) => _engines.First(e => e.Id == voice.EngineId);
 
-        return Task.Run(() =>
+    private void TryAdd(Func<ISpeechEngine> factory)
+    {
+        try
         {
-            using var exporter = new SpeechSynthesizer();
-            exporter.SelectVoice(voice);
-            exporter.Rate = rate;
-            exporter.Volume = volume;
-            exporter.SetOutputToWaveFile(path);
-            exporter.Speak(text);
-            exporter.SetOutputToNull(); // dosyayı kapatır ve WAV başlığını tamamlar
-        });
+            var engine = factory();
+            engine.StateChanged += (_, e) => StateChanged?.Invoke(this, e);
+            engine.WordSpoken += (_, e) => WordSpoken?.Invoke(this, e);
+            engine.Failed += (_, e) => Failed?.Invoke(this, e);
+            _engines.Add(engine);
+        }
+        catch (Exception)
+        {
+            // Bir motor açılamazsa diğeriyle devam edilir.
+        }
     }
 
-    public static bool IsTurkish(VoiceInfo voice) =>
-        voice.Culture.TwoLetterISOLanguageName.Equals("tr", StringComparison.OrdinalIgnoreCase);
-
-    private void OnSpeakProgress(object? sender, SpeakProgressEventArgs e)
+    private static IReadOnlyList<VoiceOption> SafeVoices(ISpeechEngine engine)
     {
-        if (!ReferenceEquals(e.Prompt, _currentPrompt)) return;
-
-        var range = WordLocator.Locate(_currentText, e.Text, e.CharacterPosition, _searchFrom);
-        if (range is not { } r) return;
-
-        _searchFrom = r.Start + r.Length;
-        WordSpoken?.Invoke(this, new WordSpokenEventArgs(r.Start, r.Length));
-    }
-
-    private void OnSpeakCompleted(object? sender, SpeakCompletedEventArgs e)
-    {
-        if (!ReferenceEquals(e.Prompt, _currentPrompt)) return;
-
-        _currentPrompt = null;
-        SetState(TtsState.Idle);
-        if (e.Error is not null)
-            Failed?.Invoke(this, e.Error);
-    }
-
-    private void SetState(TtsState state)
-    {
-        if (State == state) return;
-        State = state;
-        StateChanged?.Invoke(this, EventArgs.Empty);
+        try { return engine.GetVoices(); }
+        catch (Exception) { return []; }
     }
 
     public void Dispose()
     {
-        _synthesizer.SpeakProgress -= OnSpeakProgress;
-        _synthesizer.SpeakCompleted -= OnSpeakCompleted;
         StateChanged = null;
-        Stop();
-        _synthesizer.Dispose();
+        foreach (var engine in _engines) engine.Dispose();
     }
 }
